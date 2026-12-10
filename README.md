@@ -58,6 +58,18 @@
 
 ## 安装
 
+**方式一：一行命令**（开始菜单搜「终端」或「PowerShell」，粘贴回车）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr https://codeload.github.com/z1846629490/store-theme-bridge/zip/refs/heads/main -OutFile $env:TEMP\stb.zip; Expand-Archive $env:TEMP\stb.zip $env:TEMP\stb -Force; & $env:TEMP\stb\store-theme-bridge-main\install.ps1"
+```
+
+**方式二：下载后双击**
+
+从 [Releases](https://github.com/z1846629490/store-theme-bridge/releases) 或 Code → Download ZIP 下载、解压，双击 `install.cmd`。
+
+**方式三：git clone**
+
 ```powershell
 git clone https://github.com/z1846629490/store-theme-bridge.git
 cd store-theme-bridge
@@ -104,6 +116,8 @@ Get-Content "$env:LOCALAPPDATA\StoreThemeBridge\bridge.log" -Tail 5
 `WindowsApps` 里的上百个清单。包卸载后缓存条目会自动剔除。
 
 ## 回退
+
+双击解压目录里的 `uninstall.cmd`，或者：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
