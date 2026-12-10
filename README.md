@@ -59,7 +59,7 @@
 ## 安装
 
 ```powershell
-git clone https://github.com/<you>/store-theme-bridge.git
+git clone https://github.com/z1846629490/store-theme-bridge.git
 cd store-theme-bridge
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
