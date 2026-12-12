@@ -52,7 +52,10 @@
 2. 用 `expand.exe` 解开包内 `Theme\*.deskthemepack`（本质是 CAB）；
 3. 解到 `%LOCALAPPDATA%\Microsoft\Windows\Themes\<主题名>\`；
 4. 把 `.theme` 里的 `Wallpaper` / `ImagesRootPath` 从相对路径改成**绝对路径**
-   （不改的话只会切浅色/深色，壁纸不动——这一点在实测中确认过）。
+   （不改的话只会切浅色/深色，壁纸不动——这一点在实测中确认过）；
+5. 把 `.theme` 统一转成 **UTF-16LE + BOM**。不少第三方主题包里的 `.theme` 是纯 ANSI
+   或者"UTF-16LE 的 BOM + 单字节正文"，Windows 会**静默忽略**这种文件：`CurrentTheme`
+   能设置成功，但壁纸和配色一动不动。这也是「主题点了没反应」的常见原因。
 
 转换完成后，该主题和"你自己保存的主题"完全等价：出现在列表里、可应用、可另存、可删除。
 

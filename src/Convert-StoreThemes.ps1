@@ -16,9 +16,12 @@
     absolute paths (without that, only the light/dark mode switches and the
     wallpaper stays put). Already converted packages are skipped.
 
+    .theme files are read and written with their original encoding. Some vendors
+    ship a UTF-16LE BOM in front of single-byte ANSI text; treating that as UTF-16
+    corrupts the file, so the encoding is probed per file.
+
     Packages that were inspected and turned out not to carry a theme are cached in
-    scanned.json, so a steady-state run only enumerates installed packages (~200 ms)
-    instead of reading 150 manifests inside WindowsApps.
+    scanned.json, so a steady-state run only enumerates installed packages.
 
     It touches no system files and needs no administrator rights. Delete this
     folder and unregister the scheduled task to roll back completely.
@@ -60,6 +63,78 @@ function Write-Log {
     } catch { }
 }
 
+# ------------------------------------------------------------------ theme file codec
+
+function Read-ThemeDocument {
+    # .theme 的编码不可信：正常的是 UTF-16LE，但有的第三方包写成
+    # "UTF-16LE 的 BOM + 单字节正文"。按 BOM 判断后还要用 0x00 占比复核。
+    param([string]$Path)
+
+    $bytes  = [System.IO.File]::ReadAllBytes($Path)
+    $enc    = [System.Text.Encoding]::Default
+    $bom    = New-Object byte[] 0
+    $offset = 0
+
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        $enc = [System.Text.Encoding]::UTF8
+        $bom = [byte[]](0xEF, 0xBB, 0xBF)
+        $offset = 3
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        $bom = [byte[]](0xFF, 0xFE)
+        $offset = 2
+        $zeros = 0
+        for ($i = 2; $i -lt $bytes.Length; $i++) { if ($bytes[$i] -eq 0) { $zeros++ } }
+        $bodyLength = $bytes.Length - 2
+        if ($bodyLength -gt 0 -and ($zeros / $bodyLength) -ge 0.05) {
+            $enc = [System.Text.Encoding]::Unicode
+        }
+        # 否则维持 Default(ANSI)：BOM 是假的，正文其实是单字节
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        $enc = [System.Text.Encoding]::BigEndianUnicode
+        $bom = [byte[]](0xFE, 0xFF)
+        $offset = 2
+    } else {
+        $zeros = 0
+        foreach ($value in $bytes) { if ($value -eq 0) { $zeros++ } }
+        if ($bytes.Length -gt 0 -and ($zeros / $bytes.Length) -ge 0.05) {
+            $enc = [System.Text.Encoding]::Unicode
+        }
+    }
+
+    $text = $enc.GetString($bytes, $offset, $bytes.Length - $offset)
+    $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+
+    [pscustomobject]@{
+        Encoding   = $enc
+        Bom        = $bom
+        Newline    = $newline
+        Text       = $text
+        Lines      = @($text -split "`r?`n")
+        TrailingEol = $text.EndsWith($newline)
+    }
+}
+
+function Save-ThemeDocument {
+    # Windows 只认 UTF-16LE + BOM 的 .theme：纯 ANSI 的写法（某些第三方主题包）
+    # 会被静默忽略——CurrentTheme 能设置成功，但壁纸/颜色不会变。
+    # 所以读取时按真实编码识别，写回时一律规范化为 UTF-16LE + BOM。
+    param([string]$Path, $Document)
+
+    $text = ($Document.Lines -join $Document.Newline)
+    if ($Document.TrailingEol -and -not $text.EndsWith($Document.Newline)) {
+        $text += $Document.Newline
+    }
+
+    $body = [System.Text.Encoding]::Unicode.GetBytes($text)
+    $all = New-Object byte[] (2 + $body.Length)
+    $all[0] = 0xFF
+    $all[1] = 0xFE
+    [Array]::Copy($body, 0, $all, 2, $body.Length)
+    [System.IO.File]::WriteAllBytes($Path, $all)
+}
+
+# ------------------------------------------------------------------ package helpers
+
 function Get-ThemeExtensionFolder {
     param([string]$InstallLocation)
 
@@ -67,7 +142,6 @@ function Get-ThemeExtensionFolder {
     if (-not (Test-Path $manifest)) { return $null }
 
     try {
-        # 先做纯文本预筛：绝大多数清单根本没有主题扩展，直接 XML 解析很慢。
         $raw = [System.IO.File]::ReadAllText($manifest)
         if ($raw.IndexOf($Extension, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { return $null }
 
@@ -115,32 +189,47 @@ function Resolve-ThemePath {
 function Set-AbsoluteThemePaths {
     param([string]$ThemePath, [string]$ThemeDir)
 
-    $lines = @(Get-Content $ThemePath -Encoding Unicode)
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        # .theme 里存在 UTF-7 转义的路径写法（如 +AFw- 表示反斜杠，多见于多显示器小节）。
+    $document = Read-ThemeDocument -Path $ThemePath
+    for ($i = 0; $i -lt $document.Lines.Count; $i++) {
+        $line = $document.Lines[$i]
+        # .theme 里存在 UTF-7 转义的路径写法（如 +AFw- 表示反斜杠）。
         # 这类值 Windows 自己能解析，改写反而会破坏它，遇到就原样保留。
-        if ($lines[$i] -match '\+[A-Za-z0-9+/]{1,8}-') { continue }
+        if ($line -match '\+[A-Za-z0-9+/]{1,8}-') { continue }
 
-        if ($lines[$i] -match '^\s*Wallpaper\s*=\s*(.*)$') {
-            $absolute = Resolve-ThemePath -Value $Matches[1] -ThemeDir $ThemeDir
-            if ($absolute) { $lines[$i] = 'Wallpaper=' + $absolute }
-        } elseif ($lines[$i] -match '^\s*ImagesRootPath\s*=\s*(.*)$') {
-            $absolute = Resolve-ThemePath -Value $Matches[1] -ThemeDir $ThemeDir
-            if ($absolute) { $lines[$i] = 'ImagesRootPath=' + $absolute }
+        if ($line -match '^(\s*)Wallpaper\s*=\s*(.*)$') {
+            $absolute = Resolve-ThemePath -Value $Matches[2] -ThemeDir $ThemeDir
+            if ($absolute) { $document.Lines[$i] = $Matches[1] + 'Wallpaper=' + $absolute }
+        } elseif ($line -match '^(\s*)ImagesRootPath\s*=\s*(.*)$') {
+            $absolute = Resolve-ThemePath -Value $Matches[2] -ThemeDir $ThemeDir
+            if ($absolute) { $document.Lines[$i] = $Matches[1] + 'ImagesRootPath=' + $absolute }
         }
     }
-    Set-Content -Path $ThemePath -Value $lines -Encoding Unicode
+    Save-ThemeDocument -Path $ThemePath -Document $document
 }
 
 function Get-ThemeDisplayName {
     param([string]$ThemePath, [string]$Fallback)
 
-    foreach ($line in (Get-Content $ThemePath -Encoding Unicode)) {
+    $document = Read-ThemeDocument -Path $ThemePath
+    foreach ($line in $document.Lines) {
         if ($line -match '^\s*DisplayName\s*=\s*(.+?)\s*$' -and $Matches[1].Trim()) {
             return $Matches[1].Trim()
         }
     }
     return $Fallback
+}
+
+function Test-AlreadyConverted {
+    param([string]$ThemePath)
+
+    if (-not (Test-Path $ThemePath)) { return $false }
+    $document = Read-ThemeDocument -Path $ThemePath
+    foreach ($line in $document.Lines) {
+        if ($line -match '^\s*Wallpaper\s*=\s*(.+?)\s*$') {
+            return [System.IO.Path]::IsPathRooted($Matches[1].Trim())
+        }
+    }
+    return $false
 }
 
 function Find-PresentTheme {
@@ -152,14 +241,14 @@ function Find-PresentTheme {
     foreach ($candidate in (Get-ChildItem $ThemesRootPath -Filter *.theme -Recurse -File -ErrorAction SilentlyContinue)) {
         if ($candidate.FullName -eq $ExcludePath) { continue }
 
-        $lines = @(Get-Content $candidate.FullName -Encoding Unicode -ErrorAction SilentlyContinue)
+        $document = Read-ThemeDocument -Path $candidate.FullName
         $name = $null
-        foreach ($line in $lines) {
+        foreach ($line in $document.Lines) {
             if ($line -match '^\s*DisplayName\s*=\s*(.+?)\s*$') { $name = $Matches[1].Trim(); break }
         }
         if ($name -ne $DisplayName) { continue }
 
-        foreach ($line in $lines) {
+        foreach ($line in $document.Lines) {
             if ($line -notmatch '^\s*Wallpaper\s*=\s*(.+?)\s*$') { continue }
             $value = $Matches[1].Trim()
             if ($value -match '\+[A-Za-z0-9+/]{1,8}-') { return $candidate }
@@ -172,18 +261,6 @@ function Find-PresentTheme {
         }
     }
     return $null
-}
-
-function Test-AlreadyConverted {
-    param([string]$ThemePath)
-
-    if (-not (Test-Path $ThemePath)) { return $false }
-    foreach ($line in (Get-Content $ThemePath -Encoding Unicode)) {
-        if ($line -match '^\s*Wallpaper\s*=\s*(.+?)\s*$') {
-            return [System.IO.Path]::IsPathRooted($Matches[1].Trim())
-        }
-    }
-    return $false
 }
 
 # ------------------------------------------------------------------ state
@@ -228,7 +305,6 @@ foreach ($package in Get-AppxPackage) {
         $themeFolder = Get-ThemeExtensionFolder -InstallLocation $package.InstallLocation
         if (-not $themeFolder) { $inspected[$fullName] = $true; continue }
     } else {
-        # 已知不含主题；但主题包不缓存，因此这里只会命中"检查过且不是主题"的包
         continue
     }
 
